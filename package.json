@@ -1,0 +1,7 @@
+{
+  "name": "porssisahko-ennuste",
+  "private": true,
+  "type": "module",
+  "description": "Pörssisähkön hintaennuste 5 päiväksi – salasanasuojattu GitHub Pages -sivu",
+  "engines": { "node": ">=24" }
+}
