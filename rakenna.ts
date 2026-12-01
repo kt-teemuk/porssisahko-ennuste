@@ -9,7 +9,7 @@
  * 3. Kirjoittaa sivusto/index.html: kirjautumisnäkymä + asiakas.js + salattu data.
  *    Selain purkaa datan salasanalla ja piirtää saman näkymän kuin nettiversio.
  */
-import { computeForecast } from "./palvelin.ts";
+import { type ArchiveEntry, computeForecast } from "./palvelin.ts";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 
 const ITERATIONS = 600_000;
@@ -38,8 +38,40 @@ async function encrypt(plain: string) {
   return { v: 1, iter: ITERATIONS, salt: b64(salt), iv: b64(iv), data: b64(data) };
 }
 
+/** Hakee edellisen julkaistun sivun ja purkaa siitä ennustearkiston (tallennetut ennusteet). */
+async function loadArchive(): Promise<ArchiveEntry[]> {
+  const repo = process.env.GITHUB_REPOSITORY;
+  if (!repo) return [];
+  const [owner, name] = repo.split("/");
+  const url = name.toLowerCase() === `${owner.toLowerCase()}.github.io`
+    ? `https://${owner.toLowerCase()}.github.io/`
+    : `https://${owner.toLowerCase()}.github.io/${name}/`;
+  try {
+    const res = await fetch(`${url}?t=${Date.now()}`, { signal: AbortSignal.timeout(20_000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const html = await res.text();
+    const m = html.match(/<script id="salattu" type="application\/json">([\s\S]*?)<\/script>/);
+    if (!m) throw new Error("salattua dataa ei löytynyt");
+    const prev = JSON.parse(m[1]);
+    const fromB64 = (x: string) => Uint8Array.from(Buffer.from(x, "base64"));
+    const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveKey"]);
+    const key = await crypto.subtle.deriveKey(
+      { name: "PBKDF2", hash: "SHA-256", salt: fromB64(prev.salt), iterations: prev.iter },
+      base, { name: "AES-GCM", length: 256 }, false, ["decrypt"],
+    );
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: fromB64(prev.iv) }, key, fromB64(prev.data));
+    const archive = JSON.parse(new TextDecoder().decode(plain)).archive ?? [];
+    console.log(`Edellinen sivu luettu: ${archive.length} tallennettua ennustetta.`);
+    return archive;
+  } catch (err) {
+    console.warn(`  ! Ennustearkistoa ei saatu edelliseltä sivulta (${(err as Error).message}) – aloitetaan tyhjästä.`);
+    return [];
+  }
+}
+
+const archive = await loadArchive();
 console.log("Lasketaan ennustetta…");
-const f = await computeForecast();
+const f = await computeForecast(archive);
 for (const w of f.warnings) console.warn("  ! " + w);
 console.log(`Ennuste valmis: ${f.rows.length} tuntia, ydinvoimaa ${Math.round(f.nucNow)} MW.`);
 

@@ -353,6 +353,12 @@ function quantile(xs: number[], q: number): number {
 // ================================================================== ENNUSTE
 
 export type Row = { t: number; known: boolean; price: number; low: number; high: number; s: Supply | null };
+/** Tallennettu ennuste: tuntihinnat (€/MWh, ALV 0) alkaen hetkestä t0. */
+export type ArchiveEntry = { issued: number; t0: number; p: (number | null)[] };
+/** Päiväkohtainen osuvuus: toteutunut keskihinta ja ennusteet 1–4 päivää etukäteen (null = ei ennustetta). */
+export type DayAcc = { day: string; actual: number; fc: (number | null)[] };
+export type HorizonAcc = { h: number; days: number; maeDay: number; maeHour: number; hit: number };
+export type PastPoint = { t: number; price: number; prev: number | null };
 export type Forecast = {
   created: number;
   rows: Row[];
@@ -363,9 +369,60 @@ export type Forecast = {
   nucMax: number;
   outages: Outage[];
   warnings: string[];
+  /** Viimeiset 48 h toteutuneet hinnat + päivää aiemmin tehty ennuste. */
+  past: PastPoint[];
+  /** Mallin takautuva testi (ennustettu kunkin päivän alussa vain silloin saatavilla olleella datalla). */
+  backtestDays: DayAcc[];
+  backtestAcc: HorizonAcc[];
+  /** Oikeasti tallennetut ennusteet ja niiden osuvuus (kertyy käytön myötä). */
+  archive: ArchiveEntry[];
+  archiveDays: DayAcc[];
+  archiveAcc: HorizonAcc[];
 };
 
-export async function computeForecast(): Promise<Forecast> {
+const HORIZONS = 4; // ennuste 1–4 päivää etukäteen (5 päivän jakso sisältää myös tämän päivän)
+const ARCHIVE_DAYS = 45;
+/** Paikallisten päivämäärien erotus päivinä. */
+const dayDiff = (a: number, b: number) => {
+  const la = local(a), lb = local(b);
+  return Math.round((Date.UTC(la.y, la.m - 1, la.d) - Date.UTC(lb.y, lb.m - 1, lb.d)) / DAY);
+};
+
+/** Laskee päivä- ja horisonttikohtaisen osuvuuden. hours: [kohdetunti, horisontti, ennuste, toteutunut]. */
+function summarize(hours: [number, number, number, number][], keepDays = 21): { days: DayAcc[]; acc: HorizonAcc[] } {
+  const byDay = new Map<string, { a: Map<number, number>; f: number[][] }>();
+  const hourErr: number[][] = Array.from({ length: HORIZONS }, () => []);
+  for (const [t, h, fc, act] of hours) {
+    if (h < 1 || h > HORIZONS) continue;
+    const k = local(t).dayKey;
+    const d = byDay.get(k) ?? byDay.set(k, { a: new Map(), f: Array.from({ length: HORIZONS }, () => []) }).get(k)!;
+    d.a.set(t, act);
+    d.f[h - 1].push(fc);
+    hourErr[h - 1].push(Math.abs(fc - act));
+  }
+  const avg = (v: number[]) => v.reduce((a, b) => a + b, 0) / v.length;
+  const days: DayAcc[] = [];
+  for (const [day, d] of [...byDay].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    // vain päivät, joista toteutuneet hinnat ovat koko päivältä (≥ 20 h)
+    const full = d.f.map((v) => (v.length >= 20 ? avg(v) : null));
+    if (d.a.size < 20) continue;
+    days.push({ day, actual: avg([...d.a.values()]), fc: full });
+  }
+  const acc: HorizonAcc[] = [];
+  for (let h = 1; h <= HORIZONS; h++) {
+    const errs = days.filter((d) => d.fc[h - 1] != null).map((d) => Math.abs(d.fc[h - 1]! - d.actual));
+    acc.push({
+      h,
+      days: errs.length,
+      maeDay: errs.length ? avg(errs) : NaN,
+      maeHour: hourErr[h - 1].length ? avg(hourErr[h - 1]) : NaN,
+      hit: errs.length ? errs.filter((e) => e <= 10 / 1.255).length / errs.length : NaN, // ±1 c/kWh sis. ALV
+    });
+  }
+  return { days: days.slice(-keepDays), acc };
+}
+
+export async function computeForecast(archiveIn: ArchiveEntry[] = []): Promise<Forecast> {
   const warn: string[] = [];
   const now = Date.now();
   const startHist = floorHour(now - HISTORY_DAYS * DAY);
@@ -391,26 +448,31 @@ export async function computeForecast(): Promise<Forecast> {
   if (train.length < 24 * 30) throw new Error(`Liian vähän opetusdataa (${train.length} tuntia).`);
   const lastKnown = Math.max(...prices.keys());
 
-  const resByHorizon: number[][] = Array.from({ length: 8 }, () => []);
-  let aeH = 0, nH = 0, aeD = 0, nD = 0, aeN = 0, nN = 0;
-  for (let o = lastKnown - 5 * DAY; o > lastKnown - 65 * DAY; o -= 3 * DAY) {
+  // ---- Takautuva testi: ennuste tehdään jokaisen päivän alussa (klo 00) viimeisen 35 päivän ajalta
+  //      ja sitä verrataan seuraavien 1–4 päivän toteutuneisiin hintoihin.
+  const resByHorizon: number[][] = Array.from({ length: HORIZONS + 1 }, () => []);
+  const btHours: [number, number, number, number][] = [];
+  const btPrev = new Map<number, number>(); // päivää aiemmin tehty ennuste tunneittain
+  let aeN = 0, nN = 0;
+  for (let o = floorHour(lastKnown - DAY); o > lastKnown - 36 * DAY; o -= HOUR) {
+    if (local(o).h !== 0) continue;
     const m = trainOn(train, o);
-    const byDay = new Map<string, [number, number, number]>();
     for (const r of train) {
-      if (r.t <= o || r.t > o + 5 * DAY) continue;
+      if (r.t < o + 1 || r.t > o + (HORIZONS + 1) * DAY) continue;
+      const h = dayDiff(r.t, o);
+      if (h < 1 || h > HORIZONS) continue;
       const yhat = predictY(m, r.x);
       const e = fromY(yhat), a = fromY(r.y);
-      aeH += Math.abs(e - a); nH++;
-      resByHorizon[Math.min(7, Math.floor((r.t - o) / DAY))].push(r.y - yhat);
-      const k = local(r.t).dayKey;
-      const d = byDay.get(k) ?? byDay.set(k, [0, 0, 0]).get(k)!;
-      d[0] += e; d[1] += a; d[2]++;
+      btHours.push([r.t, h, e, a]);
+      resByHorizon[h].push(r.y - yhat);
+      if (h === 1) btPrev.set(r.t, e);
       const p7 = prices.get(r.t - 7 * DAY);
       if (p7 != null) { aeN += Math.abs(p7 - a); nN++; }
     }
-    for (const [, d] of byDay) { aeD += Math.abs(d[0] - d[1]) / d[2]; nD++; }
   }
+  const bt = summarize(btHours);
 
+  // ---- Lopullinen malli ja ennuste
   const model = trainOn(train, lastKnown);
   const firstDay = local(floorHour(now)).dayKey;
   const rows: Row[] = [];
@@ -426,30 +488,72 @@ export async function computeForecast(): Promise<Forecast> {
     }
     if (!s) continue;
     const yhat = predictY(model, features(t, weather.get(t)!, s));
-    const res = resByHorizon[Math.min(7, Math.max(0, Math.floor((t - lastKnown) / DAY)))];
+    const res = resByHorizon[Math.min(HORIZONS, Math.max(1, dayDiff(t, lastKnown)))];
     rows.push({ t, known: false, price: fromY(yhat), low: fromY(yhat + quantile(res, 0.1)), high: fromY(yhat + quantile(res, 0.9)), s });
   }
 
+  // ---- Ennustearkisto: tallennetaan yksi ennuste päivässä (päivän ensimmäinen ajo)
+  const archive = archiveIn.filter((e) => e && Array.isArray(e.p) && e.issued > now - ARCHIVE_DAYS * DAY);
+  const today = local(now).dayKey;
+  const fcRows = rows.filter((r) => !r.known);
+  if (fcRows.length && !archive.some((e) => local(e.issued).dayKey === today)) {
+    const t0 = fcRows[0].t;
+    const byT = new Map(fcRows.map((r) => [r.t, Math.round(r.price * 10) / 10]));
+    const p: (number | null)[] = [];
+    for (let t = t0; t <= fcRows[fcRows.length - 1].t; t += HOUR) p.push(byT.get(t) ?? null);
+    archive.push({ issued: now, t0, p });
+  }
+  archive.sort((a, b) => a.issued - b.issued);
+  const arHours: [number, number, number, number][] = [];
+  const arPrev = new Map<number, number>();
+  for (const e of archive) {
+    e.p.forEach((v, i) => {
+      const t = e.t0 + i * HOUR;
+      const act = prices.get(t);
+      if (v == null || act == null) return;
+      const h = dayDiff(t, e.issued);
+      arHours.push([t, h, v, act]);
+      if (h === 1) arPrev.set(t, v);
+    });
+  }
+  const ar = summarize(arHours);
+
+  // ---- Viimeiset 48 h kuvaajaan: toteutunut + päivää aiemmin tehty ennuste
+  const past: PastPoint[] = [];
+  for (let t = floorHour(now) - 48 * HOUR; t < floorHour(now); t += HOUR) {
+    const p = prices.get(t);
+    if (p != null) past.push({ t, price: p, prev: arPrev.get(t) ?? btPrev.get(t) ?? null });
+  }
+
+  const allDayErr = bt.acc.filter((a) => a.days).map((a) => a.maeDay);
+  const allHourErr = bt.acc.filter((a) => a.days).map((a) => a.maeHour);
   return {
     created: now,
     rows,
-    maeHour: aeH / nH,
-    maeDay: aeD / nD,
+    maeHour: allHourErr.reduce((a, b) => a + b, 0) / allHourErr.length,
+    maeDay: allDayErr.reduce((a, b) => a + b, 0) / allDayErr.length,
     maeNaive: aeN / nN,
     nucNow: nuclearAt(floorHour(now)),
     nucMax: Object.values(NUCLEAR_UNITS).reduce((a, b) => a + b, 0),
     outages: outages.filter((o) => o.end > now && o.start < endFc && o.mw >= 100).sort((a, b) => a.start - b.start),
     warnings: warn,
+    past,
+    backtestDays: bt.days,
+    backtestAcc: bt.acc,
+    archive,
+    archiveDays: ar.days,
+    archiveAcc: ar.acc,
   };
 }
 
 let cache: { f: Forecast; at: number } | null = null;
 let pending: Promise<Forecast> | null = null;
+let memArchive: ArchiveEntry[] = []; // Deno-versiossa arkisto säilyy vain muistissa
 async function getForecast(): Promise<Forecast> {
   if (cache && Date.now() - cache.at < CACHE_MINUTES * 60_000) return cache.f;
   if (!pending) {
-    pending = computeForecast()
-      .then((f) => { cache = { f, at: Date.now() }; return f; })
+    pending = computeForecast(memArchive)
+      .then((f) => { cache = { f, at: Date.now() }; memArchive = f.archive; return f; })
       .finally(() => { pending = null; });
   }
   try {
@@ -471,6 +575,7 @@ const fmtTime = (t: number) => { const l = local(t); return `${l.wd} ${l.d}.${l.
 
 export function renderPage(f: Forecast, vat: number, margin: number, interactive = true): string {
   const c = (eurMwh: number) => (eurMwh / 10) * (1 + vat) + margin;
+  const cd = (eurMwh: number) => (eurMwh / 10) * (1 + vat); // erotuksille ilman marginaalia
   const vatLabel = (vat > 0 ? `c/kWh, sis. ALV ${fi(vat * 100, 1).replace(",0", "")} %` : "c/kWh, ALV 0 %") +
     (margin ? `, sis. marginaali ${fi(margin, 2)} c/kWh` : "");
   const q = (alv: number) => `?alv=${alv}${margin ? `&marginaali=${margin}` : ""}`;
@@ -491,27 +596,64 @@ export function renderPage(f: Forecast, vat: number, margin: number, interactive
     return best < 0 ? "–" : `klo ${local(rs[best].t).h}–${local(rs[best].t).h + 3}`;
   };
 
-  // --- kuvaaja (SVG)
+  // --- kuvaaja (SVG): viimeiset 48 h + ennustejakso
+  type P = { t: number; price: number; low: number; high: number; known: boolean; prev: number | null };
+  const pts: P[] = [
+    ...(f.past ?? []).map((p) => ({ t: p.t, price: p.price, low: p.price, high: p.price, known: true, prev: p.prev })),
+    ...rows.map((r) => ({ t: r.t, price: r.price, low: r.low, high: r.high, known: r.known, prev: null })),
+  ];
+  const nowIdx = (f.past ?? []).length;
   const W = 1000, H = 340, L = 44, R = 10, T = 14, B = 34;
-  const vals = rows.flatMap((r) => [c(r.low), c(r.high), c(r.price)]);
+  const vals = pts.flatMap((r) => [c(r.low), c(r.high), c(r.price), ...(r.prev != null ? [c(r.prev)] : [])]);
   const yMin = Math.min(0, ...vals), yMax = Math.max(1, ...vals) * 1.05;
-  const x = (i: number) => L + (i / Math.max(1, rows.length - 1)) * (W - L - R);
+  const x = (i: number) => L + (i / Math.max(1, pts.length - 1)) * (W - L - R);
   const y = (v: number) => T + (1 - (v - yMin) / (yMax - yMin)) * (H - T - B);
-  const band = rows.map((r, i) => `${x(i).toFixed(1)},${y(c(r.high)).toFixed(1)}`).join(" ") + " " +
-    rows.map((r, i) => `${x(i).toFixed(1)},${y(c(r.low)).toFixed(1)}`).reverse().join(" ");
-  const line = (pred: (r: Row, i: number) => boolean) =>
-    rows.map((r, i) => (pred(r, i) ? `${x(i).toFixed(1)},${y(c(r.price)).toFixed(1)}` : "")).filter(Boolean).join(" ");
-  const fcIdx = rows.findIndex((r) => !r.known);
+  const fcIdx = pts.findIndex((r) => !r.known);
+  const bandPts = pts.map((r, i) => ({ r, i })).filter(({ i }) => fcIdx >= 0 && i >= fcIdx - 1);
+  const band = bandPts.map(({ r, i }) => `${x(i).toFixed(1)},${y(c(r.high)).toFixed(1)}`).join(" ") + " " +
+    bandPts.map(({ r, i }) => `${x(i).toFixed(1)},${y(c(r.low)).toFixed(1)}`).reverse().join(" ");
+  const line = (pred: (r: P, i: number) => boolean, val: (r: P) => number | null = (r) => r.price) =>
+    pts.map((r, i) => (pred(r, i) && val(r) != null ? `${x(i).toFixed(1)},${y(c(val(r)!)).toFixed(1)}` : "")).filter(Boolean).join(" ");
   let grid = "";
   const step = Math.max(1, Math.ceil((yMax - yMin) / 6));
   for (let v = Math.ceil(yMin / step) * step; v <= yMax; v += step)
     grid += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" class="g"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end">${v}</text>`;
-  rows.forEach((r, i) => {
+  pts.forEach((r, i) => {
     const lp = local(r.t);
-    if (lp.h === 0 || i === 0)
+    if (lp.h === 0)
       grid += `<line x1="${x(i)}" x2="${x(i)}" y1="${T}" y2="${H - B}" class="g"/><text x="${x(i) + 4}" y="${H - B + 20}">${lp.wd} ${lp.d}.${lp.m}.</text>`;
   });
-  const nowX = x(0);
+  const nowX = x(nowIdx);
+  const hasPrev = pts.some((p) => p.prev != null);
+  // tiedot kursorin kohdalla näytettävää hintaa varten
+  const tip = pts.map((r) => {
+    const lp = local(r.t);
+    return [
+      `${lp.wd} ${lp.d}.${lp.m}. klo ${String(lp.h).padStart(2, "0")}–${String(lp.h + 1).padStart(2, "0")}`,
+      fi(c(r.price)),
+      r.known ? (r.t < f.created - HOUR ? 1 : 2) : 0,
+      r.known ? "" : `${fi(c(r.low), 1)}–${fi(c(r.high), 1)}`,
+      r.prev != null ? fi(c(r.prev)) : "",
+    ];
+  });
+  const svgChart = `<div class="chart" id="kuvaaja"><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Hintakuvaaja">${grid}
+<polygon points="${band}" fill="var(--band)" opacity=".8"/>
+${hasPrev ? `<polyline points="${line((r) => r.prev != null, (r) => r.prev)}" fill="none" stroke="var(--mut)" stroke-width="1.6" stroke-dasharray="4 3"/>` : ""}
+<polyline points="${line((r) => r.known)}" fill="none" stroke="var(--k)" stroke-width="2.2"/>
+<polyline points="${line((_, i) => fcIdx >= 0 && i >= Math.max(0, fcIdx - 1))}" fill="none" stroke="var(--f)" stroke-width="2.2"/>
+<line x1="${nowX}" x2="${nowX}" y1="${T}" y2="${H - B}" stroke="var(--fg)" stroke-dasharray="3 3" opacity=".4"/>
+<text x="${nowX + 4}" y="${T + 10}" style="font-size:11px">nyt</text>
+<line id="kv" x1="0" x2="0" y1="${T}" y2="${H - B}" stroke="var(--fg)" stroke-width="1" opacity="0"/>
+<circle id="kp" r="4.5" fill="var(--fg)" opacity="0"/></svg><div id="kt" class="tt" hidden></div></div>
+<script>(()=>{const D=${JSON.stringify(tip).replace(/</g, "\\u003c")},X=${JSON.stringify(pts.map((_, i) => +x(i).toFixed(1)))},Y=${JSON.stringify(pts.map((r) => +y(c(r.price)).toFixed(1)))},W=${W};
+const box=document.getElementById("kuvaaja"),svg=box.querySelector("svg"),v=document.getElementById("kv"),p=document.getElementById("kp"),t=document.getElementById("kt");
+const lab=["ennuste","toteutunut","vahvistettu"];
+function show(e){const r=svg.getBoundingClientRect();const sx=(e.clientX-r.left)/r.width*W;let i=0,b=1e9;for(let k=0;k<X.length;k++){const d=Math.abs(X[k]-sx);if(d<b){b=d;i=k}}
+const d=D[i];v.setAttribute("x1",X[i]);v.setAttribute("x2",X[i]);v.setAttribute("opacity",".5");p.setAttribute("cx",X[i]);p.setAttribute("cy",Y[i]);p.setAttribute("opacity","1");
+t.innerHTML="<b>"+d[1]+" c/kWh</b><span>"+d[0]+"</span><span>"+lab[d[2]]+(d[3]?" · 80 % väli "+d[3]:"")+"</span>"+(d[4]?"<span>ennuste päivää aiemmin: "+d[4]+"</span>":"");
+t.hidden=false;const px=X[i]/W*r.width,bw=box.getBoundingClientRect().width,tw=t.offsetWidth;t.style.left=Math.max(0,Math.min(bw-tw,px-tw/2))+"px";}
+function hide(){v.setAttribute("opacity","0");p.setAttribute("opacity","0");t.hidden=true}
+svg.addEventListener("pointermove",show);svg.addEventListener("pointerdown",show);svg.addEventListener("pointerleave",hide);})()</script>`;
 
   // --- päivätaulukko ja tuntilistat
   const dayCards = [...days].map(([, rs]) => {
@@ -552,6 +694,10 @@ svg{width:100%;height:auto}svg text{font-size:12px;fill:var(--mut)}@media(max-wi
 .hours{border-collapse:collapse;margin-top:10px;width:100%;max-width:360px}.hours td,.hours th{padding:3px 8px;text-align:right;border-bottom:1px solid var(--line);font-size:14px}
 .hours td:first-child,.hours th:first-child{text-align:left}.fc td:nth-child(2){color:var(--f)}.rng{color:var(--mut);font-size:12px}
 .mf{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;font-size:14px;margin:0 0 12px}.mf input[name=marginaali]{width:80px;padding:5px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font-size:15px}.mf button{padding:5px 12px;border-radius:6px;border:0;background:var(--k);color:#fff;font-size:14px}.mf .muted{font-size:12px;flex-basis:100%}
+.chart{position:relative;touch-action:pan-y}.chart svg{cursor:crosshair}.tt{position:absolute;top:0;pointer-events:none;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:6px 10px;box-shadow:0 2px 10px rgba(0,0,0,.15);font-size:12px;white-space:nowrap}
+.tt b{display:block;font-size:16px}.tt span{display:block;color:var(--mut)}
+.acc{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:0 0 12px}.acc>div{background:var(--card);border-radius:10px;padding:10px 14px}.acc b{display:block;font-size:19px}.acc span{display:block;font-size:12px;color:var(--mut)}
+.acct{border-collapse:collapse;width:100%;font-size:14px}.acct td,.acct th{padding:5px 8px;text-align:right;border-bottom:1px solid var(--line)}.acct td:first-child,.acct th:first-child{text-align:left}.acct small{font-size:11px}.up{color:#c92a2a}.dn{color:#2b8a3e}
 .warn{background:#fff4ce;color:#5c4400;padding:8px 12px;border-radius:8px;font-size:13px}footer{color:var(--mut);font-size:12px;margin-top:28px;line-height:1.5}
 a{color:var(--k)}
 </style></head><body>
@@ -568,22 +714,49 @@ ${warnings}
 <div><b>± ${fi((f.maeDay / 10) * (1 + vat))}</b><span>päivän keskihinnan tyypillinen virhe</span></div>
 </div>
 ${energyCards(f)}
-<div class="lg"><i style="background:var(--k)"></i>vahvistettu<i style="background:var(--f)"></i>ennuste<i style="background:var(--band);height:10px"></i>80 % vaihteluväli</div>
-<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Hintakuvaaja">${grid}
-<polygon points="${band}" fill="var(--band)" opacity=".8"/>
-<polyline points="${line((r) => r.known)}" fill="none" stroke="var(--k)" stroke-width="2.2"/>
-<polyline points="${line((_, i) => fcIdx >= 0 && i >= Math.max(0, fcIdx - 1))}" fill="none" stroke="var(--f)" stroke-width="2.2"/>
-<line x1="${nowX}" x2="${nowX}" y1="${T}" y2="${H - B}" stroke="var(--fg)" stroke-dasharray="3 3" opacity=".4"/></svg>
+<div class="lg"><i style="background:var(--k)"></i>toteutunut / vahvistettu<i style="background:var(--f)"></i>ennuste<i style="background:var(--band);height:10px"></i>80 % vaihteluväli${hasPrev ? `<i style="background:var(--mut);height:2px"></i>ennuste päivää aiemmin` : ""}<span class="muted"> · vie kursori tai sormi kuvaajan päälle</span></div>
+${svgChart}
 <h2>Päivät <span class="muted" style="font-weight:400;font-size:13px">– avaa päivä nähdäksesi tuntihinnat</span></h2>
 ${dayCards}
+${accuracySection(f, vat)}
 <h2>Ydinvoiman käyttökeskeytykset ennustejaksolla</h2>
 ${outages}
-<footer>Tarkkuus: 20 takautuvassa 5 vrk ennusteessa tuntihinnan keskivirhe ${fi(c(f.maeHour))} c/kWh ja päivän keskihinnan ${fi(c(f.maeDay))} c/kWh
-(vertailu "sama kuin viikko sitten": ${fi(c(f.maeNaive))} c/kWh).<br>
+<footer>Takautuvassa testissä (35 päivää, ennusteet 1–4 päivää etukäteen) tuntihinnan keskivirhe ${fi(cd(f.maeHour))} c/kWh ja päivän keskihinnan ${fi(cd(f.maeDay))} c/kWh
+(vertailu "sama kuin viikko sitten": ${fi(cd(f.maeNaive))} c/kWh).<br>
 Jäännöskuorma = arvioitu kulutus − tuuli − aurinko − ydin − vesi. Mitä suurempi, sitä enemmän tarvitaan tuontia ja kallista säätövoimaa.<br>
 Lähteet: hinnat sahkotin.fi / Nord Pool, sää Open-Meteo, ydinvoiman käyttökeskeytykset Nord Pool REMIT UMM.
 Ennuste ei tiedä äkillisiä vikoja eikä siirtoyhteyksien rajoituksia ennen kuin ne ilmoitetaan.</footer>
 </body></html>`;
+}
+
+/** Ennusteen osuvuus: tallennetut ennusteet vs. toteutunut, ja mallin takautuva testi. */
+function accuracySection(f: Forecast, vat: number): string {
+  const cd = (eurMwh: number) => (eurMwh / 10) * (1 + vat);
+  if (!f.backtestAcc) return "";
+  const useArchive = (f.archiveDays ?? []).length >= 7;
+  const acc = useArchive ? f.archiveAcc : f.backtestAcc;
+  const cards = acc.filter((a) => a.days).map((a) => `<div><span>${a.h === 1 ? "huomisen hinta" : `${a.h} päivää etukäteen`}</span><b>± ${fi(cd(a.maeDay))}</b><span>päivän keskihinnan virhe · osuma ±1 c ${Math.round(a.hit * 100)} %</span><span>tuntihinnan virhe ± ${fi(cd(a.maeHour))}</span></div>`).join("");
+  const table = (days: DayAcc[], title: string, note: string) => {
+    if (!days.length) return "";
+    const cell = (fc: number | null, act: number) => {
+      if (fc == null) return "<td>–</td>";
+      const d = cd(fc - act);
+      return `<td>${fi(cd(fc))} <small class="${d > 0 ? "up" : "dn"}">${d > 0 ? "+" : "−"}${fi(Math.abs(d))}</small></td>`;
+    };
+    const rowsHtml = [...days].reverse().slice(0, 14).map((d) => {
+      const [y, m, dd] = d.day.split("-").map(Number);
+      const wd = new Intl.DateTimeFormat("fi-FI", { weekday: "short", timeZone: "UTC" }).format(new Date(Date.UTC(y, m - 1, dd)));
+      return `<tr><td>${wd} ${dd}.${m}.</td><td><b>${fi(cd(d.actual))}</b></td>${d.fc.map((v) => cell(v, d.actual)).join("")}</tr>`;
+    }).join("");
+    return `<details class="day" ${useArchive === (title.startsWith("Tallennetut")) ? "open" : ""}><summary><span class="d">${title}</span><span class="m">${note}</span></summary>
+<table class="acct"><tr><th>Päivä</th><th>Toteutunut</th><th>1 pv ennen</th><th>2 pv</th><th>3 pv</th><th>4 pv</th></tr>${rowsHtml}</table></details>`;
+  };
+  const arN = (f.archiveDays ?? []).length;
+  return `<h2>Ennusteen osuvuus <span class="muted" style="font-weight:400;font-size:13px">– päivän keskihinta, ALV ${vat > 0 ? "sis." : "0"}, ilman marginaalia</span></h2>
+<p class="muted" style="font-size:13px;margin:0 0 10px">${useArchive ? `Perustuu ${arN} päivän tallennettuihin ennusteisiin, joita on verrattu toteutuneisiin hintoihin.` : `Tallennettuja ennusteita on vasta ${arN} päivältä, joten luvut perustuvat toistaiseksi mallin takautuvaan testiin (35 päivää). Tallennetut ennusteet otetaan käyttöön, kun niitä on kertynyt viikon ajalta.`}</p>
+<div class="acc">${cards}</div>
+${table(f.archiveDays ?? [], "Tallennetut ennusteet", arN ? `${arN} päivää, toteutunut vs. silloin tehty ennuste` : "kertyy päivittäin")}
+${table(f.backtestDays, "Takautuva testi", "malli ajettu kunkin päivän alussa silloin saatavilla olleella datalla")}`;
 }
 
 /** Tuotantomuotojen kortit: käytettävissä oleva / tuotettu teho nyt vs. asennettu kapasiteetti. */
