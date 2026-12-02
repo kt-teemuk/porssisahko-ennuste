@@ -174,7 +174,9 @@ async function fetchPrices(from: number, to: number, warn: string[]): Promise<Ma
     for (const [h, vs] of extra) if (!buckets.has(h)) buckets.set(h, vs);
     ok = true;
   } catch (err) {
-    warn.push(`porssisahko.net: ${(err as Error).message}`);
+    // varalähde: näytetään käyttäjälle vain, jos myös päälähde petti
+    if (ok) console.warn(`  (porssisahko.net: ${(err as Error).message})`);
+    else warn.push(`porssisahko.net: ${(err as Error).message}`);
   }
   if (!ok) throw new Error("Hintoja ei saatu haettua mistään lähteestä.");
   const out = new Map<number, number>();
@@ -259,7 +261,12 @@ async function fetchWeather(from: number, to: number, warn: string[], cache?: We
   try {
     parseOpenMeteo(await getJson(`https://api.open-meteo.com/v1/forecast?${q}&past_days=2&forecast_days=${FORECAST_DAYS + 2}`, 45_000, 3), out, true);
   } catch (err) {
-    warn.push(`Open-Meteo-ennuste: ${(err as Error).message}`);
+    // Arkistoitujen ennusteiden rajapinta sisältää myös tulevat päivät, joten ennusterajapinnan
+    // katkos näytetään käyttäjälle vain, jos säätietoa ei sen takia ole koko ennustejaksolle.
+    const futureHours = [...out.keys()].filter((t) => t > Date.now()).length;
+    const msg = `Open-Meteo-ennuste: ${(err as Error).message}`;
+    if (futureHours >= FORECAST_DAYS * 24 - 12) console.warn(`  (${msg} – käytettiin varalähdettä)`);
+    else warn.push(msg);
   }
   // 4) Varalähde: jos historia jäi vajaaksi, haetaan ennusterajapinnasta n. 3 kk menneisyyttä
   if (failed) {
