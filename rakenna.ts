@@ -9,7 +9,7 @@
  * 3. Kirjoittaa sivusto/index.html: kirjautumisnäkymä + asiakas.js + salattu data.
  *    Selain purkaa datan salasanalla ja piirtää saman näkymän kuin nettiversio.
  */
-import { type ArchiveEntry, computeForecast } from "./palvelin.ts";
+import { type ArchiveEntry, computeForecast, type WeatherCache } from "./palvelin.ts";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 
 const ITERATIONS = 600_000;
@@ -70,8 +70,21 @@ async function loadArchive(): Promise<ArchiveEntry[]> {
 }
 
 const archive = await loadArchive();
+
+// Säähistorian välimuisti (GitHub Actions -välimuisti, ei julkinen): nopeuttaa ajoa ja vähentää kyselyitä
+const CACHE_FILE = new URL("./valimuisti/saa.json", import.meta.url);
+let weatherCache: WeatherCache = {};
+try {
+  weatherCache = JSON.parse(await readFile(CACHE_FILE, "utf8"));
+  console.log(`Säähistorian välimuisti: ${Object.keys(weatherCache).length} tuntia.`);
+} catch {
+  console.log("Säähistorian välimuistia ei ole – haetaan koko historia.");
+}
+
 console.log("Lasketaan ennustetta…");
-const f = await computeForecast(archive);
+const f = await computeForecast(archive, weatherCache);
+await mkdir(new URL("./valimuisti/", import.meta.url), { recursive: true });
+await writeFile(CACHE_FILE, JSON.stringify(weatherCache));
 for (const w of f.warnings) console.warn("  ! " + w);
 console.log(`Ennuste valmis: ${f.rows.length} tuntia, ydinvoimaa ${Math.round(f.nucNow)} MW.`);
 

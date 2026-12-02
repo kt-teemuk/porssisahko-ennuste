@@ -127,13 +127,23 @@ function powerCurve(ws: number): number {
 }
 
 // deno-lint-ignore no-explicit-any
-async function getJson(url: string): Promise<any> {
-  const res = await fetch(url, {
-    headers: { "User-Agent": "porssisahko-ennuste/2.0", Accept: "application/json" },
-    signal: AbortSignal.timeout(25_000),
-  });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText} – ${new URL(url).host}`);
-  return res.json();
+async function getJson(url: string, timeoutMs = 30_000, tries = 3): Promise<any> {
+  let lastErr: Error = new Error("tuntematon virhe");
+  for (let i = 0; i < tries; i++) {
+    if (i) await new Promise((r) => setTimeout(r, 4000 * i)); // tauko ennen uutta yritystä
+    try {
+      const res = await fetch(url, {
+        headers: { "User-Agent": "porssisahko-ennuste/2.1", Accept: "application/json" },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (res.ok) return await res.json();
+      lastErr = new Error(`${res.status} ${res.statusText} – ${new URL(url).host}`);
+      if (res.status < 500 && res.status !== 429) break; // pysyvä virhe: ei kannata yrittää uudelleen
+    } catch (err) {
+      lastErr = err as Error;
+    }
+  }
+  throw lastErr;
 }
 const isoDate = (t: number) => new Date(t).toISOString().slice(0, 10);
 
@@ -199,20 +209,77 @@ function parseOpenMeteo(raw: any, out: Map<number, Weather>, overwrite: boolean)
   });
 }
 
-async function fetchWeather(from: number, to: number, warn: string[]): Promise<Map<number, Weather>> {
+/** Säähistorian välimuisti: tunti (ms) → [tuulivoimaindeksi, lämpötila, säteily]. Säilytetään ajojen välillä. */
+export type WeatherCache = Record<string, [number, number, number]>;
+
+/**
+ * Säähistoria (arkistoidut ennusteet) + tuorein sääennuste.
+ * Historia haetaan 60 päivän paloissa ja uudelleenyrityksin. Jos välimuisti on annettu, siitä
+ * käytetään vanhat tunnit ja Open-Meteosta haetaan vain viimeiset päivät.
+ */
+async function fetchWeather(from: number, to: number, warn: string[], cache?: WeatherCache): Promise<Map<number, Weather>> {
   const sites = [...WIND_SITES, ...TEMP_SITES];
   const q =
     `latitude=${sites.map((s) => s[0]).join(",")}&longitude=${sites.map((s) => s[1]).join(",")}` +
     "&hourly=wind_speed_100m,temperature_2m,shortwave_radiation&wind_speed_unit=ms&timezone=GMT";
   const out = new Map<number, Weather>();
-  const [fc, hist] = await Promise.allSettled([
-    getJson(`https://api.open-meteo.com/v1/forecast?${q}&past_days=2&forecast_days=${FORECAST_DAYS + 2}`),
-    getJson(`https://historical-forecast-api.open-meteo.com/v1/forecast?${q}&start_date=${isoDate(from)}&end_date=${isoDate(to)}`),
-  ]);
-  if (fc.status === "fulfilled") parseOpenMeteo(fc.value, out, true);
-  else warn.push(`Open-Meteo-ennuste: ${(fc.reason as Error).message}`);
-  if (hist.status === "fulfilled") parseOpenMeteo(hist.value, out, false);
-  else throw new Error(`Säähistoriaa ei saatu: ${(hist.reason as Error).message}`);
+
+  // 1) Välimuisti (vain menneet tunnit, ei viimeisiä 3 vrk – arkistoidut ennusteet voivat vielä täydentyä)
+  const stableUntil = floorHour(Date.now() - 3 * DAY);
+  let cachedUntil = from;
+  if (cache) {
+    let n = 0;
+    for (const [k, v] of Object.entries(cache)) {
+      const t = Number(k);
+      if (t < from || t >= stableUntil) continue;
+      out.set(t, { wind: v[0], temp: v[1], solar: v[2] });
+      n++;
+    }
+    // välimuistia käytetään, jos se kattaa jakson lähes kokonaan
+    const expected = (stableUntil - from) / HOUR;
+    if (n > expected * 0.97) cachedUntil = stableUntil;
+    else out.clear();
+  }
+
+  // 2) Puuttuva historia 60 päivän paloissa
+  const chunks: [number, number][] = [];
+  for (let s = cachedUntil; s < to; s += 60 * DAY) chunks.push([s, Math.min(to, s + 60 * DAY)]);
+  const hist = await Promise.allSettled(
+    chunks.map(([s, e]) =>
+      getJson(`https://historical-forecast-api.open-meteo.com/v1/forecast?${q}&start_date=${isoDate(s)}&end_date=${isoDate(e)}`, 60_000, 3)
+    ),
+  );
+  let failed = 0;
+  hist.forEach((h, i) => {
+    if (h.status === "fulfilled") parseOpenMeteo(h.value, out, false);
+    else { failed++; warn.push(`Säähistoria ${isoDate(chunks[i][0])}–${isoDate(chunks[i][1])}: ${(h.reason as Error).message}`); }
+  });
+
+  // 3) Tuorein ennuste korvaa historian tulevilta ja viimeisiltä tunneilta
+  try {
+    parseOpenMeteo(await getJson(`https://api.open-meteo.com/v1/forecast?${q}&past_days=2&forecast_days=${FORECAST_DAYS + 2}`, 45_000, 3), out, true);
+  } catch (err) {
+    warn.push(`Open-Meteo-ennuste: ${(err as Error).message}`);
+  }
+  // 4) Varalähde: jos historia jäi vajaaksi, haetaan ennusterajapinnasta n. 3 kk menneisyyttä
+  if (failed) {
+    try {
+      parseOpenMeteo(await getJson(`https://api.open-meteo.com/v1/forecast?${q}&past_days=92&forecast_days=1`, 60_000, 2), out, false);
+    } catch (err) {
+      warn.push(`Säähistorian varalähde: ${(err as Error).message}`);
+    }
+  }
+  const future = [...out.keys()].filter((t) => t > Date.now()).length;
+  if (future < 24) throw new Error("Sääennustetta ei saatu.");
+  if (out.size < 24 * 45) throw new Error(`Säähistoriaa liian vähän (${Math.round(out.size / 24)} vrk).`);
+
+  // Päivitä välimuisti
+  if (cache) {
+    for (const k of Object.keys(cache)) if (Number(k) < from) delete cache[k];
+    for (const [t, w] of out) {
+      if (t < stableUntil) cache[String(t)] = [+w.wind.toFixed(4), +w.temp.toFixed(2), +w.solar.toFixed(4)];
+    }
+  }
   return out;
 }
 
@@ -438,7 +505,7 @@ function summarize(hours: [number, number, number, number][], keepDays = 21): { 
   return { days: days.slice(-keepDays), acc };
 }
 
-export async function computeForecast(archiveIn: ArchiveEntry[] = []): Promise<Forecast> {
+export async function computeForecast(archiveIn: ArchiveEntry[] = [], weatherCache?: WeatherCache): Promise<Forecast> {
   const warn: string[] = [];
   const now = Date.now();
   const startHist = floorHour(now - HISTORY_DAYS * DAY);
@@ -446,7 +513,7 @@ export async function computeForecast(archiveIn: ArchiveEntry[] = []): Promise<F
 
   const [prices, weather, outages] = await Promise.all([
     fetchPrices(startHist, endFc, warn),
-    fetchWeather(startHist, endFc, warn),
+    fetchWeather(startHist, endFc, warn, weatherCache),
     fetchNuclear(warn),
   ]);
   const nuclearAt = makeNuclearLookup(outages, startHist);
