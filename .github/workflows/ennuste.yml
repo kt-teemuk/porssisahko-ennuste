@@ -2,7 +2,7 @@ name: Päivitä hintaennuste
 
 on:
   schedule:
-    - cron: "7 * * * *"   # tunnin välein (UTC), GitHub voi viivästyttää muutamia minuutteja
+    - cron: "23 * * * *"  # tunnin välein (UTC); GitHub voi viivästyttää tai joskus ohittaa ajoja
   workflow_dispatch:       # käsin: Actions → Päivitä hintaennuste → Run workflow
   push:
     branches: [main]
@@ -33,10 +33,24 @@ jobs:
       - name: Käännä selainosa
         run: npx --yes esbuild@0.25.0 asiakas.ts --bundle --minify --format=iife --target=es2020 --outfile=asiakas.js
 
+      - name: Hae säähistorian välimuisti
+        uses: actions/cache/restore@v4
+        with:
+          path: valimuisti
+          key: saa-${{ github.run_id }}
+          restore-keys: saa-
+
       - name: Laske ennuste ja salaa sivu
         run: node rakenna.ts
         env:
           SIVUN_SALASANA: ${{ secrets.SIVUN_SALASANA }}
+
+      - name: Tallenna säähistorian välimuisti
+        if: always() && hashFiles('valimuisti/saa.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: valimuisti
+          key: saa-${{ github.run_id }}
 
       - uses: actions/configure-pages@v5
 
