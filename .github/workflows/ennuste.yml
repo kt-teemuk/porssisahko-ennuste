@@ -2,7 +2,9 @@ name: Päivitä hintaennuste
 
 on:
   schedule:
-    - cron: "23 * * * *"  # tunnin välein (UTC); GitHub voi viivästyttää tai joskus ohittaa ajoja
+    # kaksi ajankohtaa tunnissa: GitHub voi viivästyttää tai ohittaa yksittäisiä ajastettuja ajoja
+    - cron: "23 * * * *"
+    - cron: "53 * * * *"
   workflow_dispatch:       # käsin: Actions → Päivitä hintaennuste → Run workflow
   push:
     branches: [main]
