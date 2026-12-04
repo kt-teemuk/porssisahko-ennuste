@@ -1,16 +1,13 @@
 name: Päivitä hintaennuste
 
 on:
-  schedule:
-    # kaksi ajankohtaa tunnissa: GitHub voi viivästyttää tai ohittaa yksittäisiä ajastettuja ajoja
-    - cron: "23 * * * *"
-    - cron: "53 * * * *"
+  # Tunnin välein tapahtuvan käynnistyksen hoitaa Google Apps Script (Pörssisähkö-ajastus).
   workflow_dispatch:       # käsin: Actions → Päivitä hintaennuste → Run workflow
   push:
     branches: [main]
 
 permissions:
-  contents: write
+  contents: read
   pages: write
   id-token: write
 
@@ -24,7 +21,7 @@ jobs:
     timeout-minutes: 15
     environment:
       name: github-pages
-      url: ${{ steps.julkaise.outputs.page_url }}
+      url: ${{ steps.julkaise.outputs.page_url || steps.julkaise2.outputs.page_url }}
     steps:
       - uses: actions/checkout@v5
 
@@ -60,15 +57,17 @@ jobs:
         with:
           path: sivusto
 
+      # GitHub Pages -julkaisu epäonnistuu joskus satunnaisesti ("No artifacts named github-pages"),
+      # joten se yritetään tarvittaessa uudelleen hetken päästä.
       - id: julkaise
         uses: actions/deploy-pages@v4
+        continue-on-error: true
 
-      # GitHub pysäyttää ajastukset, jos repositoriossa ei ole tapahtunut mitään 60 päivään.
-      - name: Pidä ajastus käynnissä
-        run: |
-          if [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -gt $(( 45 * 86400 )) ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git commit --allow-empty -m "Ajastuksen ylläpito"
-            git push
-          fi
+      - name: Odota ennen uutta julkaisuyritystä
+        if: steps.julkaise.outcome == 'failure'
+        run: sleep 45
+
+      - id: julkaise2
+        if: steps.julkaise.outcome == 'failure'
+        uses: actions/deploy-pages@v4
+
