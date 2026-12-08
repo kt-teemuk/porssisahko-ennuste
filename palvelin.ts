@@ -22,7 +22,10 @@
 
 // ================================================================== ASETUKSET
 
-const FORECAST_DAYS = 5;
+const FORECAST_DAYS = 7; // lasketaan aina 7 päivää; sivulla voi valita näytetäänkö 4 vai 7
+export const SHOW_DAYS_OPTIONS = [4, 7];
+/** Päivät, joita alkaen ennuste on vain suuntaa antava (0 = tänään). */
+const INDICATIVE_FROM_DAY = 5;
 const HISTORY_DAYS = 400;
 const HALF_LIFE_DAYS = 30;
 const RIDGE_LAMBDA = 2.0;
@@ -469,7 +472,7 @@ export type Forecast = {
   band: BandInfo;
 };
 
-const HORIZONS = 4; // ennuste 1–4 päivää etukäteen (5 päivän jakso sisältää myös tämän päivän)
+const HORIZONS = 6; // ennuste 1–6 päivää etukäteen (7 päivän jakso sisältää myös tämän päivän)
 const ARCHIVE_DAYS = 45;
 const BAND_FULL_TRUST_DAYS = 14; // näin monen päivän tallennettujen ennusteiden jälkeen vaihteluväli perustuu niihin kokonaan
 /** Paikallisten päivämäärien erotus päivinä. */
@@ -695,13 +698,20 @@ const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&
 export const fi = (x: number, d = 2) => x.toFixed(d).replace(".", ",");
 const fmtTime = (t: number) => { const l = local(t); return `${l.wd} ${l.d}.${l.m}. klo ${String(l.h).padStart(2, "0")}`; };
 
-export function renderPage(f: Forecast, vat: number, margin: number, interactive = true): string {
+export function renderPage(f: Forecast, vat: number, margin: number, interactive = true, showDays = 4): string {
+  showDays = SHOW_DAYS_OPTIONS.includes(showDays) ? showDays : 4;
+  const maxH = showDays - 1; // näytettävien ennusteiden pisin horisontti
   const c = (eurMwh: number) => (eurMwh / 10) * (1 + vat) + margin;
   const cd = (eurMwh: number) => (eurMwh / 10) * (1 + vat); // erotuksille ilman marginaalia
   const vatLabel = (vat > 0 ? `c/kWh, sis. ALV ${fi(vat * 100, 1).replace(",0", "")} %` : "c/kWh, ALV 0 %") +
     (margin ? `, sis. marginaali ${fi(margin, 2)} c/kWh` : "");
-  const q = (alv: number) => `?alv=${alv}${margin ? `&marginaali=${margin}` : ""}`;
-  const rows = f.rows;
+  const q = (alv: number, pv = showDays) => `?alv=${alv}${margin ? `&marginaali=${margin}` : ""}&paivat=${pv}`;
+  const alvNow = +(vat * 100).toFixed(1);
+  const dayIndex = (t: number) => {
+    const a = local(t), b = local(f.created);
+    return Math.round((Date.UTC(a.y, a.m - 1, a.d) - Date.UTC(b.y, b.m - 1, b.d)) / DAY);
+  };
+  const rows = f.rows.filter((r) => dayIndex(r.t) < showDays);
   const days = new Map<string, Row[]>();
   for (const r of rows) { const k = local(r.t).dayKey; (days.get(k) ?? days.set(k, []).get(k)!).push(r); }
   const avg = (rs: Row[]) => rs.reduce((s, r) => s + r.price, 0) / rs.length;
@@ -780,13 +790,13 @@ svg.addEventListener("pointermove",show);svg.addEventListener("pointerdown",show
   // --- päivätaulukko ja tuntilistat
   const dayCards = [...days].map(([, rs]) => {
     const lp = local(rs[0].t);
-    const src = rs.every((r) => r.known) ? "vahvistettu" : rs.some((r) => r.known) ? "osin vahvistettu" : "ennuste";
+    const src = rs.every((r) => r.known) ? "vahvistettu" : rs.some((r) => r.known) ? "osin vahvistettu" : dayIndex(rs[0].t) >= INDICATIVE_FROM_DAY ? "suuntaa antava" : "ennuste";
     const hours = rs.map((r) => {
       const h = String(local(r.t).h).padStart(2, "0");
       const band = r.known ? "" : `<span class="rng">${fi(c(r.low), 1)}–${fi(c(r.high), 1)}</span>`;
       return `<tr class="${r.known ? "" : "fc"}"><td>${h}</td><td>${fi(c(r.price))}${r.known ? "" : " *"}</td><td>${band}</td></tr>`;
     }).join("");
-    return `<details class="day"><summary><span class="d">${lp.wd} ${lp.d}.${lp.m}.</span><span class="p">${fi(c(avg(rs)))}</span><span class="m">min ${fi(c(Math.min(...rs.map((r) => r.price))), 1)} · max ${fi(c(Math.max(...rs.map((r) => r.price))), 1)} · halvin 3 h ${cheapest(rs)}</span><span class="m">tuuli ${sAvg(rs, (s) => s.wind)} GW · ydin ${sAvg(rs, (s) => s.nuclear)} GW · vesi ${sAvg(rs, (s) => s.hydro)} GW · jäännöskuorma ${sAvg(rs, (s) => s.residual)} GW</span><span class="tag ${src === "ennuste" ? "e" : "v"}">${src}</span></summary>
+    return `<details class="day"><summary><span class="d">${lp.wd} ${lp.d}.${lp.m}.</span><span class="p">${fi(c(avg(rs)))}</span><span class="m">min ${fi(c(Math.min(...rs.map((r) => r.price))), 1)} · max ${fi(c(Math.max(...rs.map((r) => r.price))), 1)} · halvin 3 h ${cheapest(rs)}</span><span class="m">tuuli ${sAvg(rs, (s) => s.wind)} GW · ydin ${sAvg(rs, (s) => s.nuclear)} GW · vesi ${sAvg(rs, (s) => s.hydro)} GW · jäännöskuorma ${sAvg(rs, (s) => s.residual)} GW</span><span class="tag ${src === "ennuste" ? "e" : src === "suuntaa antava" ? "s" : "v"}">${src}</span></summary>
 <table class="hours"><tr><th>Tunti</th><th>Hinta</th><th>80 % väli</th></tr>${hours}</table></details>`;
   }).join("");
 
@@ -812,7 +822,8 @@ svg{width:100%;height:auto}svg text{font-size:12px;fill:var(--mut)}@media(max-wi
 .lg{font-size:13px;color:var(--mut)}.lg i{display:inline-block;width:14px;height:4px;margin:0 5px 2px 12px;vertical-align:middle}
 .day{background:var(--card);border-radius:10px;margin:8px 0;padding:10px 14px}.day summary{cursor:pointer;list-style:none;display:flex;flex-wrap:wrap;gap:4px 14px;align-items:baseline}
 .day summary::-webkit-details-marker{display:none}.d{font-weight:600;min-width:70px}.p{font-size:20px;font-weight:700}.m{font-size:13px;color:var(--mut);flex-basis:100%}
-.tag{font-size:12px;padding:1px 8px;border-radius:10px;margin-left:auto}.tag.v{background:#dbe9ff;color:#174ea6}.tag.e{background:#ffe3cf;color:#8a3400}
+.tag{font-size:12px;padding:1px 8px;border-radius:10px;margin-left:auto}.tag.v{background:#dbe9ff;color:#174ea6}.tag.s{background:#eee;color:#555}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden;vertical-align:middle}.seg a{padding:3px 12px;text-decoration:none;color:var(--fg);font-size:13px}.seg a.on{background:var(--k);color:#fff}.tag.e{background:#ffe3cf;color:#8a3400}
 .hours{border-collapse:collapse;margin-top:10px;width:100%;max-width:360px}.hours td,.hours th{padding:3px 8px;text-align:right;border-bottom:1px solid var(--line);font-size:14px}
 .hours td:first-child,.hours th:first-child{text-align:left}.fc td:nth-child(2){color:var(--f)}.rng{color:var(--mut);font-size:12px}
 .mf{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;font-size:14px;margin:0 0 12px}.mf input[name=marginaali]{width:80px;padding:5px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font-size:15px}.mf button{padding:5px 12px;border-radius:6px;border:0;background:var(--k);color:#fff;font-size:14px}.mf .muted{font-size:12px;flex-basis:100%}
@@ -825,25 +836,26 @@ a{color:var(--k)}
 </style></head><body>
 <h1>Pörssisähkön hintaennuste</h1>
 <p class="sub">${vatLabel} · laskettu ${new Date(f.created).toLocaleString("fi-FI", { timeZone: TZ })}${interactive ? ` · <a href="${q(vat > 0 ? 0 : 25.5)}">${vat > 0 ? "näytä verottomat" : "näytä verolliset"}</a>` : ""}</p>
-${interactive ? `<form class="mf" method="get"><input type="hidden" name="alv" value="${+(vat * 100).toFixed(1)}">
+${interactive ? `<p class="sub">Näytä <span class="seg">${SHOW_DAYS_OPTIONS.map((n) => `<a href="${q(alvNow, n)}" class="${n === showDays ? "on" : ""}">${n} pv</a>`).join("")}</span>${showDays === 7 ? ` <span class="muted" style="font-size:12px">– päivät ${INDICATIVE_FROM_DAY + 1}–7 ovat suuntaa antavia</span>` : ""}</p>` : ""}
+${interactive ? `<form class="mf" method="get"><input type="hidden" name="alv" value="${alvNow}"><input type="hidden" name="paivat" value="${showDays}">
 <label>Sähkösopimuksen marginaali <input name="marginaali" inputmode="decimal" placeholder="esim. 0,49" value="${margin ? fi(margin, 2) : ""}"> c/kWh</label>
-<button>Päivitä</button>${margin ? ` <a href="?alv=${+(vat * 100).toFixed(1)}&marginaali=0">poista</a>` : ""}
+<button>Päivitä</button>${margin ? ` <a href="?alv=${alvNow}&marginaali=0&paivat=${showDays}">poista</a>` : ""}
 <span class="muted">Syötä sopimuksesi mukaisena${vat > 0 ? " (yleensä sis. ALV)" : " (ALV 0)"}. Lisätään kaikkiin hintoihin ja muistetaan tässä selaimessa.</span></form>
-<script>(()=>{try{const u=new URL(location.href),k="marginaali";if(u.searchParams.has(k)){localStorage.setItem(k,u.searchParams.get(k)||"")}else{const v=localStorage.getItem(k);if(v&&v!=="0"){u.searchParams.set(k,v);location.replace(u)}}}catch(e){}})()</script>` : `<p class="muted" style="font-size:13px;margin:0 0 12px">Marginaali kysytään ohjelman käynnistyksen yhteydessä (tai: node ennuste.mjs --marginaali=0.49).</p>`}
+<script>(()=>{try{const u=new URL(location.href);let ch=false;for(const k of ["marginaali","paivat"]){if(u.searchParams.has(k)){localStorage.setItem(k,u.searchParams.get(k)||"")}else{const v=localStorage.getItem(k);if(v&&v!=="0"){u.searchParams.set(k,v);ch=true}}}if(ch)location.replace(u)}catch(e){}})()</script>` : `<p class="muted" style="font-size:13px;margin:0 0 12px">Marginaali kysytään ohjelman käynnistyksen yhteydessä (tai: node ennuste.mjs --marginaali=0.49).</p>`}
 ${warnings}
 <div class="kpi">
 <div><b>${fi(c(rows[0]?.price ?? NaN))}</b><span>hinta nyt</span></div>
-<div><b>± ${fi((f.maeDay / 10) * (1 + vat))}</b><span>päivän keskihinnan tyypillinen virhe</span></div>
+<div><b>± ${fi((typicalDayError(f, maxH) / 10) * (1 + vat))}</b><span>päivän keskihinnan tyypillinen virhe (${showDays} pv)</span></div>
 </div>
 ${energyCards(f)}
 <div class="lg"><i style="background:var(--k)"></i>toteutunut / vahvistettu<i style="background:var(--f)"></i>ennuste<i style="background:var(--band);height:10px"></i>80 % vaihteluväli${hasPrev ? `<i style="background:var(--mut);height:2px"></i>ennuste päivää aiemmin` : ""}<span class="muted"> · vie kursori tai sormi kuvaajan päälle</span></div>
 ${svgChart}
 <h2>Päivät <span class="muted" style="font-weight:400;font-size:13px">– avaa päivä nähdäksesi tuntihinnat</span></h2>
 ${dayCards}
-${accuracySection(f, vat)}
+${accuracySection(f, vat, maxH)}
 <h2>Ydinvoiman käyttökeskeytykset ennustejaksolla</h2>
 ${outages}
-<footer>Takautuvassa testissä (35 päivää, ennusteet 1–4 päivää etukäteen) tuntihinnan keskivirhe ${fi(cd(f.maeHour))} c/kWh ja päivän keskihinnan ${fi(cd(f.maeDay))} c/kWh
+<footer>Takautuvassa testissä (35 päivää, ennusteet 1–6 päivää etukäteen) tuntihinnan keskivirhe ${fi(cd(f.maeHour))} c/kWh ja päivän keskihinnan ${fi(cd(f.maeDay))} c/kWh
 (vertailu "sama kuin viikko sitten": ${fi(cd(f.maeNaive))} c/kWh).<br>
 Jäännöskuorma = arvioitu kulutus − tuuli − aurinko − ydin − vesi. Mitä suurempi, sitä enemmän tarvitaan tuontia ja kallista säätövoimaa.<br>
 Lähteet: hinnat sahkotin.fi / Nord Pool, sää Open-Meteo, ydinvoiman käyttökeskeytykset Nord Pool REMIT UMM.
@@ -852,12 +864,19 @@ Ennuste ei tiedä äkillisiä vikoja eikä siirtoyhteyksien rajoituksia ennen ku
 }
 
 /** Ennusteen osuvuus: tallennetut ennusteet vs. toteutunut, ja mallin takautuva testi. */
-function accuracySection(f: Forecast, vat: number): string {
+/** Tyypillinen päivän keskihinnan virhe näytettävillä horisonteilla (tallennetut ennusteet, kun niitä on viikon ajalta). */
+function typicalDayError(f: Forecast, maxH: number): number {
+  const useArchive = (f.archiveDays ?? []).length >= 7;
+  const acc = (useArchive ? f.archiveAcc : f.backtestAcc ?? []).filter((a) => a.h <= maxH && a.days && Number.isFinite(a.maeDay));
+  return acc.length ? acc.reduce((s, a) => s + a.maeDay, 0) / acc.length : f.maeDay;
+}
+
+function accuracySection(f: Forecast, vat: number, maxH = 3): string {
   const cd = (eurMwh: number) => (eurMwh / 10) * (1 + vat);
   if (!f.backtestAcc) return "";
   const useArchive = (f.archiveDays ?? []).length >= 7;
   const acc = useArchive ? f.archiveAcc : f.backtestAcc;
-  const cards = acc.filter((a) => a.days).map((a) => `<div><span>${a.h === 1 ? "huomisen hinta" : `${a.h} päivää etukäteen`}</span><b>± ${fi(cd(a.maeDay))}</b><span>päivän keskihinnan virhe · osuma ±1 c ${Math.round(a.hit * 100)} %</span><span>tuntihinnan virhe ± ${fi(cd(a.maeHour))}</span></div>`).join("");
+  const cards = acc.filter((a) => a.days && a.h <= maxH).map((a) => `<div><span>${a.h === 1 ? "huomisen hinta" : `${a.h} päivää etukäteen`}</span><b>± ${fi(cd(a.maeDay))}</b><span>päivän keskihinnan virhe · osuma ±1 c ${Math.round(a.hit * 100)} %</span><span>tuntihinnan virhe ± ${fi(cd(a.maeHour))}</span></div>`).join("");
   const table = (days: DayAcc[], title: string, note: string) => {
     if (!days.length) return "";
     const cell = (fc: number | null, act: number) => {
@@ -868,10 +887,10 @@ function accuracySection(f: Forecast, vat: number): string {
     const rowsHtml = [...days].reverse().slice(0, 14).map((d) => {
       const [y, m, dd] = d.day.split("-").map(Number);
       const wd = new Intl.DateTimeFormat("fi-FI", { weekday: "short", timeZone: "UTC" }).format(new Date(Date.UTC(y, m - 1, dd)));
-      return `<tr><td>${wd} ${dd}.${m}.</td><td><b>${fi(cd(d.actual))}</b></td>${d.fc.map((v) => cell(v, d.actual)).join("")}</tr>`;
+      return `<tr><td>${wd} ${dd}.${m}.</td><td><b>${fi(cd(d.actual))}</b></td>${d.fc.slice(0, maxH).map((v) => cell(v, d.actual)).join("")}</tr>`;
     }).join("");
     return `<details class="day" ${useArchive === (title.startsWith("Tallennetut")) ? "open" : ""}><summary><span class="d">${title}</span><span class="m">${note}</span></summary>
-<table class="acct"><tr><th>Päivä</th><th>Toteutunut</th><th>1 pv ennen</th><th>2 pv</th><th>3 pv</th><th>4 pv</th></tr>${rowsHtml}</table></details>`;
+<table class="acct"><tr><th>Päivä</th><th>Toteutunut</th>${Array.from({ length: maxH }, (_, i) => `<th>${i ? `${i + 1} pv` : "1 pv ennen"}</th>`).join("")}</tr>${rowsHtml}</table></details>`;
   };
   const arN = (f.archiveDays ?? []).length;
   return `<h2>Ennusteen osuvuus <span class="muted" style="font-weight:400;font-size:13px">– päivän keskihinta, ALV ${vat > 0 ? "sis." : "0"}, ilman marginaalia</span></h2>
@@ -988,7 +1007,8 @@ export async function handler(req: Request): Promise<Response> {
     const vat = alvParam != null && Number.isFinite(Number(alvParam)) ? Math.min(50, Math.max(0, Number(alvParam))) / 100 : 0.255;
     const mRaw = Number((url.searchParams.get("marginaali") ?? "0").replace(",", ".").trim() || "0");
     const margin = Number.isFinite(mRaw) ? Math.min(100, Math.max(-100, mRaw)) : 0;
-    return new Response(renderPage(f, vat, margin), { headers: { "Content-Type": "text/html; charset=utf-8", ...securityHeaders } });
+    const pv = Number(url.searchParams.get("paivat") ?? 4);
+    return new Response(renderPage(f, vat, margin, true, pv), { headers: { "Content-Type": "text/html; charset=utf-8", ...securityHeaders } });
   } catch (err) {
     console.error(err);
     return new Response(`Ennustetta ei voitu laskea: ${(err as Error).message}\nYritä hetken päästä uudelleen.`, {
