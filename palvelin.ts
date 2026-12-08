@@ -23,7 +23,7 @@
 // ================================================================== ASETUKSET
 
 const FORECAST_DAYS = 7; // lasketaan aina 7 päivää; sivulla voi valita näytetäänkö 4 vai 7
-export const SHOW_DAYS_OPTIONS = [4, 7];
+export const SHOW_DAYS_OPTIONS = [5, 7];
 /** Päivät, joita alkaen ennuste on vain suuntaa antava (0 = tänään). */
 const INDICATIVE_FROM_DAY = 5;
 const HISTORY_DAYS = 400;
@@ -698,8 +698,8 @@ const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&
 export const fi = (x: number, d = 2) => x.toFixed(d).replace(".", ",");
 const fmtTime = (t: number) => { const l = local(t); return `${l.wd} ${l.d}.${l.m}. klo ${String(l.h).padStart(2, "0")}`; };
 
-export function renderPage(f: Forecast, vat: number, margin: number, interactive = true, showDays = 4): string {
-  showDays = SHOW_DAYS_OPTIONS.includes(showDays) ? showDays : 4;
+export function renderPage(f: Forecast, vat: number, margin: number, interactive = true, showDays = 5): string {
+  showDays = SHOW_DAYS_OPTIONS.includes(showDays) ? showDays : 5;
   const maxH = showDays - 1; // näytettävien ennusteiden pisin horisontti
   const c = (eurMwh: number) => (eurMwh / 10) * (1 + vat) + margin;
   const cd = (eurMwh: number) => (eurMwh / 10) * (1 + vat); // erotuksille ilman marginaalia
@@ -871,7 +871,7 @@ function typicalDayError(f: Forecast, maxH: number): number {
   return acc.length ? acc.reduce((s, a) => s + a.maeDay, 0) / acc.length : f.maeDay;
 }
 
-function accuracySection(f: Forecast, vat: number, maxH = 3): string {
+function accuracySection(f: Forecast, vat: number, maxH = 4): string {
   const cd = (eurMwh: number) => (eurMwh / 10) * (1 + vat);
   if (!f.backtestAcc) return "";
   const useArchive = (f.archiveDays ?? []).length >= 7;
@@ -1007,7 +1007,7 @@ export async function handler(req: Request): Promise<Response> {
     const vat = alvParam != null && Number.isFinite(Number(alvParam)) ? Math.min(50, Math.max(0, Number(alvParam))) / 100 : 0.255;
     const mRaw = Number((url.searchParams.get("marginaali") ?? "0").replace(",", ".").trim() || "0");
     const margin = Number.isFinite(mRaw) ? Math.min(100, Math.max(-100, mRaw)) : 0;
-    const pv = Number(url.searchParams.get("paivat") ?? 4);
+    const pv = Number(url.searchParams.get("paivat") ?? 5);
     return new Response(renderPage(f, vat, margin, true, pv), { headers: { "Content-Type": "text/html; charset=utf-8", ...securityHeaders } });
   } catch (err) {
     console.error(err);
