@@ -62,7 +62,8 @@ async function show(f: Forecast) {
   const m = Number((q.get("marginaali") ?? "0").replace(",", ".").trim() || "0");
   const margin = Number.isFinite(m) ? Math.min(100, Math.max(-100, m)) : 0;
 
-  let html = renderPage(f, vat, margin, true);
+  const pv = Number(q.get("paivat") ?? 4);
+  let html = renderPage(f, vat, margin, true, pv);
   const ageH = (Date.now() - f.created) / 3600_000;
   if (ageH > 3) {
     html = html.replace("</h1>", `</h1><p class="warn">Ennuste on ${Math.round(ageH)} tuntia vanha – automaattinen päivitys ei ole ehkä toiminut.</p>`);
