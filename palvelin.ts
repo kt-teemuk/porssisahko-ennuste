@@ -48,6 +48,32 @@ export const SOLAR_CAPACITY_MW: [string, number][] = [
 const HYDRO_GW_BY_MONTH = [1.6, 1.5, 1.4, 1.6, 2.6, 2.0, 1.6, 1.4, 1.4, 1.6, 1.6, 1.6];
 /** Vesivoiman asennettu teho (MW). */
 export const HYDRO_CAPACITY_MW = 3200;
+
+/**
+ * Sähkönsiirto ja sähkövero kokonaishintaa varten (c/kWh, sis. ALV 25,5 %).
+ * Päivitä, kun verkkoyhtiön hinnasto tai sähkövero muuttuu.
+ *  - Siirto: Caruna Espoo Oy, Yösiirto (Espoo, Kauniainen, Kirkkonummi; sama hinta 2026 ja 1.1.2027 alkaen):
+ *    päivä klo 7–22, yö klo 22–7
+ *  - Sähkövero: veroluokka I 1.4.2026 alkaen, sis. huoltovarmuusmaksun (2,325 c/kWh + ALV)
+ */
+export const FEES = {
+  name: "Caruna Espoo Yösiirto",
+  transferDay: 2.64,
+  transferNight: 1.15,
+  tax: 2.917875,
+  nightFrom: 22, // klo 22–7 yöhinta
+  nightTo: 7,
+  vatIncluded: 0.255,
+};
+/** Onko tunti yösiirron aikaa (paikallista aikaa). */
+export const isNightHour = (t: number) => { const h = local(t).h; return h >= FEES.nightFrom || h < FEES.nightTo; };
+/** Siirto + vero tunnille t (c/kWh, sis. ALV). */
+export const feesAt = (t: number) => (isNightHour(t) ? FEES.transferNight : FEES.transferDay) + FEES.tax;
+/**
+ * Siirto + vero muunnettuna samaan yksikköön kuin pörssihinta (€/MWh ilman ALV:tä), jotta ne voidaan
+ * lisätä hintaan ennen kuin näkymä lisää valitun ALV:n. ALV 25,5 % → näkyy sis. ALV, ALV 0 → ilman.
+ */
+export const feesEurMwh = (t: number) => (feesAt(t) / (1 + FEES.vatIncluded)) * 10;
 /** Ydinvoimayksiköt ja nettotehot (MW). */
 const NUCLEAR_UNITS: Record<string, number> = {
   "Olkiluoto 1": 890,
@@ -698,20 +724,24 @@ const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&
 export const fi = (x: number, d = 2) => x.toFixed(d).replace(".", ",");
 const fmtTime = (t: number) => { const l = local(t); return `${l.wd} ${l.d}.${l.m}. klo ${String(l.h).padStart(2, "0")}`; };
 
-export function renderPage(f: Forecast, vat: number, margin: number, interactive = true, showDays = 5): string {
+export function renderPage(f: Forecast, vat: number, margin: number, interactive = true, showDays = 5, total = true): string {
   showDays = SHOW_DAYS_OPTIONS.includes(showDays) ? showDays : 5;
   const maxH = showDays - 1; // näytettävien ennusteiden pisin horisontti
   const c = (eurMwh: number) => (eurMwh / 10) * (1 + vat) + margin;
   const cd = (eurMwh: number) => (eurMwh / 10) * (1 + vat); // erotuksille ilman marginaalia
   const vatLabel = (vat > 0 ? `c/kWh, sis. ALV ${fi(vat * 100, 1).replace(",0", "")} %` : "c/kWh, ALV 0 %") +
-    (margin ? `, sis. marginaali ${fi(margin, 2)} c/kWh` : "");
-  const q = (alv: number, pv = showDays) => `?alv=${alv}${margin ? `&marginaali=${margin}` : ""}&paivat=${pv}`;
+    (margin ? `, sis. marginaali ${fi(margin, 2)} c/kWh` : "") +
+    (total ? `, sis. siirto (${FEES.name}: päivä ${fi(FEES.transferDay / (vat > 0 ? 1 : 1 + FEES.vatIncluded))} / yö ${fi(FEES.transferNight / (vat > 0 ? 1 : 1 + FEES.vatIncluded))}) ja sähkövero ${fi(FEES.tax / (vat > 0 ? 1 : 1 + FEES.vatIncluded))}` : ", pelkkä sähköenergia");
+  const q = (alv: number, pv = showDays, tot = total) => `?alv=${alv}${margin ? `&marginaali=${margin}` : ""}&paivat=${pv}&hinta=${tot ? "kokonais" : "sahko"}`;
+  // Kokonaishinta: pörssihinta + siirto (päivä/yö) + sähkövero tunneittain
+  const F = (t: number) => (total ? feesEurMwh(t) : 0);
   const alvNow = +(vat * 100).toFixed(1);
   const dayIndex = (t: number) => {
     const a = local(t), b = local(f.created);
     return Math.round((Date.UTC(a.y, a.m - 1, a.d) - Date.UTC(b.y, b.m - 1, b.d)) / DAY);
   };
-  const rows = f.rows.filter((r) => dayIndex(r.t) < showDays);
+  const rows = f.rows.filter((r) => dayIndex(r.t) < showDays)
+    .map((r) => ({ ...r, price: r.price + F(r.t), low: r.low + F(r.t), high: r.high + F(r.t) }));
   const days = new Map<string, Row[]>();
   for (const r of rows) { const k = local(r.t).dayKey; (days.get(k) ?? days.set(k, []).get(k)!).push(r); }
   const avg = (rs: Row[]) => rs.reduce((s, r) => s + r.price, 0) / rs.length;
@@ -731,7 +761,7 @@ export function renderPage(f: Forecast, vat: number, margin: number, interactive
   // --- kuvaaja (SVG): viimeiset 48 h + ennustejakso
   type P = { t: number; price: number; low: number; high: number; known: boolean; prev: number | null };
   const pts: P[] = [
-    ...(f.past ?? []).map((p) => ({ t: p.t, price: p.price, low: p.price, high: p.price, known: true, prev: p.prev })),
+    ...(f.past ?? []).map((p) => ({ t: p.t, price: p.price + F(p.t), low: p.price + F(p.t), high: p.price + F(p.t), known: true, prev: p.prev != null ? p.prev + F(p.t) : null })),
     ...rows.map((r) => ({ t: r.t, price: r.price, low: r.low, high: r.high, known: r.known, prev: null })),
   ];
   const nowIdx = (f.past ?? []).length;
@@ -836,12 +866,12 @@ a{color:var(--k)}
 </style></head><body>
 <h1>Pörssisähkön hintaennuste</h1>
 <p class="sub">${vatLabel} · laskettu ${new Date(f.created).toLocaleString("fi-FI", { timeZone: TZ })}${interactive ? ` · <a href="${q(vat > 0 ? 0 : 25.5)}">${vat > 0 ? "näytä verottomat" : "näytä verolliset"}</a>` : ""}</p>
-${interactive ? `<p class="sub">Näytä <span class="seg">${SHOW_DAYS_OPTIONS.map((n) => `<a href="${q(alvNow, n)}" class="${n === showDays ? "on" : ""}">${n} pv</a>`).join("")}</span>${showDays === 7 ? ` <span class="muted" style="font-size:12px">– päivät ${INDICATIVE_FROM_DAY + 1}–7 ovat suuntaa antavia</span>` : ""}</p>` : ""}
-${interactive ? `<form class="mf" method="get"><input type="hidden" name="alv" value="${alvNow}"><input type="hidden" name="paivat" value="${showDays}">
+${interactive ? `<p class="sub">Hinta <span class="seg"><a href="${q(alvNow, showDays, true)}" class="${total ? "on" : ""}">kokonaishinta</a><a href="${q(alvNow, showDays, false)}" class="${total ? "" : "on"}">pelkkä sähkö</a></span> &nbsp; Näytä <span class="seg">${SHOW_DAYS_OPTIONS.map((n) => `<a href="${q(alvNow, n)}" class="${n === showDays ? "on" : ""}">${n} pv</a>`).join("")}</span>${showDays === 7 ? ` <span class="muted" style="font-size:12px">– päivät ${INDICATIVE_FROM_DAY + 1}–7 ovat suuntaa antavia</span>` : ""}</p>` : ""}
+${interactive ? `<form class="mf" method="get"><input type="hidden" name="alv" value="${alvNow}"><input type="hidden" name="paivat" value="${showDays}"><input type="hidden" name="hinta" value="${total ? "kokonais" : "sahko"}">
 <label>Sähkösopimuksen marginaali <input name="marginaali" inputmode="decimal" placeholder="esim. 0,49" value="${margin ? fi(margin, 2) : ""}"> c/kWh</label>
-<button>Päivitä</button>${margin ? ` <a href="?alv=${alvNow}&marginaali=0&paivat=${showDays}">poista</a>` : ""}
+<button>Päivitä</button>${margin ? ` <a href="?alv=${alvNow}&marginaali=0&paivat=${showDays}&hinta=${total ? "kokonais" : "sahko"}">poista</a>` : ""}
 <span class="muted">Syötä sopimuksesi mukaisena${vat > 0 ? " (yleensä sis. ALV)" : " (ALV 0)"}. Lisätään kaikkiin hintoihin ja muistetaan tässä selaimessa.</span></form>
-<script>(()=>{try{const u=new URL(location.href);let ch=false;for(const k of ["marginaali","paivat"]){if(u.searchParams.has(k)){localStorage.setItem(k,u.searchParams.get(k)||"")}else{const v=localStorage.getItem(k);if(v&&v!=="0"){u.searchParams.set(k,v);ch=true}}}if(ch)location.replace(u)}catch(e){}})()</script>` : `<p class="muted" style="font-size:13px;margin:0 0 12px">Marginaali kysytään ohjelman käynnistyksen yhteydessä (tai: node ennuste.mjs --marginaali=0.49).</p>`}
+<script>(()=>{try{const u=new URL(location.href);let ch=false;for(const k of ["marginaali","paivat","hinta"]){if(u.searchParams.has(k)){localStorage.setItem(k,u.searchParams.get(k)||"")}else{const v=localStorage.getItem(k);if(v&&v!=="0"){u.searchParams.set(k,v);ch=true}}}if(ch)location.replace(u)}catch(e){}})()</script>` : `<p class="muted" style="font-size:13px;margin:0 0 12px">Marginaali kysytään ohjelman käynnistyksen yhteydessä (tai: node ennuste.mjs --marginaali=0.49).</p>`}
 ${warnings}
 <div class="kpi">
 <div><b>${fi(c(rows[0]?.price ?? NaN))}</b><span>hinta nyt</span></div>
@@ -1008,7 +1038,8 @@ export async function handler(req: Request): Promise<Response> {
     const mRaw = Number((url.searchParams.get("marginaali") ?? "0").replace(",", ".").trim() || "0");
     const margin = Number.isFinite(mRaw) ? Math.min(100, Math.max(-100, mRaw)) : 0;
     const pv = Number(url.searchParams.get("paivat") ?? 5);
-    return new Response(renderPage(f, vat, margin, true, pv), { headers: { "Content-Type": "text/html; charset=utf-8", ...securityHeaders } });
+    const total = url.searchParams.get("hinta") !== "sahko";
+    return new Response(renderPage(f, vat, margin, true, pv, total), { headers: { "Content-Type": "text/html; charset=utf-8", ...securityHeaders } });
   } catch (err) {
     console.error(err);
     return new Response(`Ennustetta ei voitu laskea: ${(err as Error).message}\nYritä hetken päästä uudelleen.`, {
