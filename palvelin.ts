@@ -843,7 +843,7 @@ svg.addEventListener("pointermove",show);svg.addEventListener("pointerdown",show
 *{box-sizing:border-box}body{font-family:system-ui,-apple-system,sans-serif;max-width:1040px;margin:0 auto;padding:16px;color:var(--fg);background:var(--bg)}
 h1{font-size:22px;margin:4px 0}h2{font-size:16px;margin:26px 0 8px}.muted,.sub{color:var(--mut)}.sub{font-size:14px;margin:0 0 12px}
 .kpi{display:flex;gap:10px;flex-wrap:wrap;margin:12px 0}.kpi div{background:var(--card);border-radius:10px;padding:10px 14px;min-width:150px}
-.kpi b{display:block;font-size:20px}.kpi span{font-size:12px;color:var(--mut)}
+.kpi b{display:block;font-size:20px}.kpi span{font-size:12px;color:var(--mut)}.kpi span.brk{display:block;margin-top:4px}
 .en{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin:0 0 16px}.en>div{background:var(--card);border-radius:10px;padding:10px 14px}
 .en .t{font-size:13px;font-weight:600}.en b{display:block;font-size:19px;margin-top:2px}.en b small{font-size:13px;font-weight:400;color:var(--mut)}
 .en .bar{height:6px;border-radius:3px;background:var(--line);margin:6px 0 4px;overflow:hidden}.en .bar i{display:block;height:100%;border-radius:3px}
@@ -874,7 +874,7 @@ ${interactive ? `<form class="mf" method="get"><input type="hidden" name="alv" v
 <script>(()=>{try{const u=new URL(location.href);let ch=false;for(const k of ["marginaali","paivat","hinta"]){if(u.searchParams.has(k)){localStorage.setItem(k,u.searchParams.get(k)||"")}else{const v=localStorage.getItem(k);if(v&&v!=="0"){u.searchParams.set(k,v);ch=true}}}if(ch)location.replace(u)}catch(e){}})()</script>` : `<p class="muted" style="font-size:13px;margin:0 0 12px">Marginaali kysytään ohjelman käynnistyksen yhteydessä (tai: node ennuste.mjs --marginaali=0.49).</p>`}
 ${warnings}
 <div class="kpi">
-<div><b>${fi(c(rows[0]?.price ?? NaN))}</b><span>hinta nyt</span></div>
+<div><b>${fi(c(rows[0]?.price ?? NaN))}</b><span>hinta nyt</span>${total && rows[0] ? `<span class="brk">sähkö ${fi(c(rows[0].price - F(rows[0].t)))} + siirto ja vero ${fi(cd(F(rows[0].t)))} (${isNightHour(rows[0].t) ? "yö" : "päivä"})</span>` : ""}</div>
 <div><b>± ${fi((typicalDayError(f, maxH) / 10) * (1 + vat))}</b><span>päivän keskihinnan tyypillinen virhe (${showDays} pv)</span></div>
 </div>
 ${energyCards(f)}
